@@ -1,0 +1,2 @@
+"""Telegram callback data definitions."""
+

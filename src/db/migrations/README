@@ -1,0 +1,6 @@
+Alembic migrations live here.
+
+Create the first migration after the database layer is accepted:
+
+    alembic revision --autogenerate -m "create bootstrap tables"
+

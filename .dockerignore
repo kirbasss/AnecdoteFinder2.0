@@ -1,0 +1,14 @@
+.env
+.venv
+__pycache__
+.pytest_cache
+.pytest_tmp
+.ruff_cache
+.mypy_cache
+.git
+mlruns
+artifacts/embeddings/*.npy
+artifacts/faiss/*.index
+D
+-H
+-d

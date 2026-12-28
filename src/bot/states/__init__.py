@@ -1,0 +1,2 @@
+"""Telegram FSM state definitions."""
+

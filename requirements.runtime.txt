@@ -1,0 +1,14 @@
+aiogram>=3.10,<4
+alembic>=1.13,<2
+asyncpg>=0.29,<1
+datasets>=3.0,<5
+faiss-cpu>=1.8,<2
+fastapi>=0.112,<1
+lightgbm>=4.5,<5
+numpy>=1.26,<3
+pydantic>=2.8,<3
+pydantic-settings>=2.4,<3
+scikit-learn>=1.5,<2
+sentence-transformers>=3.0,<4
+sqlalchemy[asyncio]>=2.0,<3
+uvicorn[standard]>=0.30,<1

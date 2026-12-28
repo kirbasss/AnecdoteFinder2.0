@@ -1,0 +1,122 @@
+services:
+  app:
+    build: .
+    command: >
+      sh -c "alembic upgrade head &&
+      exec uvicorn api.main:app --host 0.0.0.0 --port 8000"
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://anecdote:anecdote@postgres:5432/anecdote_finder
+      ARTIFACTS_DIR: /artifacts
+      HF_HOME: /ml-cache/huggingface
+      HF_HUB_CACHE: /ml-cache/huggingface/hub
+      HF_DATASETS_CACHE: /ml-cache/huggingface/datasets
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-1}
+      TRANSFORMERS_OFFLINE: ${TRANSFORMERS_OFFLINE:-1}
+      SENTENCE_TRANSFORMERS_HOME: /ml-cache/sentence-transformers
+    ports:
+      - "8000:8000"
+    volumes:
+      - .:/app
+      - ${HOST_ARTIFACTS_DIR:-./artifacts}:/artifacts
+      - ${HOST_ML_CACHE_DIR:-D:/ml-cache}:/ml-cache
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  bot:
+    build: .
+    command: >
+      sh -c "alembic upgrade head &&
+      exec python -m bot.main"
+    profiles:
+      - bot
+    env_file:
+      - .env
+    environment:
+      RECOMMENDATION_RANKER_ENABLED: ${BOT_RANKER_ENABLED:-false}
+      RANKER_ARTIFACT_PATH: ${BOT_RANKER_PATH:-/artifacts/ranker/lightgbm}
+      DATABASE_URL: postgresql+asyncpg://anecdote:anecdote@postgres:5432/anecdote_finder
+      ARTIFACTS_DIR: /artifacts
+      HF_HOME: /ml-cache/huggingface
+      HF_HUB_CACHE: /ml-cache/huggingface/hub
+      HF_DATASETS_CACHE: /ml-cache/huggingface/datasets
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-1}
+      TRANSFORMERS_OFFLINE: ${TRANSFORMERS_OFFLINE:-1}
+      SENTENCE_TRANSFORMERS_HOME: /ml-cache/sentence-transformers
+    volumes:
+      - .:/app
+      - ${HOST_ARTIFACTS_DIR:-./artifacts}:/artifacts
+      - ${HOST_ML_CACHE_DIR:-D:/ml-cache}:/ml-cache
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  ranker-worker:
+    image: ${COMPOSE_PROJECT_NAME:-anecdotefinder20}-app
+    build: .
+    profiles: [bot]
+    restart: unless-stopped
+    command: >
+      python -u -m training.refresh_ranker
+      --interval ${RANKER_INTERVAL_SECONDS:-21600}
+      --min-changes ${RANKER_MIN_CHANGES:-10}
+    environment:
+      DATABASE_URL: postgresql+asyncpg://anecdote:anecdote@postgres:5432/anecdote_finder
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-m3}
+      RANKER_ARTIFACT_PATH: ${BOT_RANKER_PATH:-/artifacts/ranker/lightgbm}
+      ARTIFACTS_DIR: /artifacts
+      OPENBLAS_NUM_THREADS: 1
+      OMP_NUM_THREADS: 1
+    volumes:
+      - .:/app:ro
+      - ${HOST_ARTIFACTS_DIR:-./artifacts}:/artifacts
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  mailing-worker:
+    build: .
+    command: >
+      sh -c "alembic upgrade head &&
+      exec python -m workers.mailing"
+    profiles:
+      - mailing
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://anecdote:anecdote@postgres:5432/anecdote_finder
+      ARTIFACTS_DIR: /artifacts
+      HF_HOME: /ml-cache/huggingface
+      HF_HUB_CACHE: /ml-cache/huggingface/hub
+      HF_DATASETS_CACHE: /ml-cache/huggingface/datasets
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-1}
+      TRANSFORMERS_OFFLINE: ${TRANSFORMERS_OFFLINE:-1}
+      SENTENCE_TRANSFORMERS_HOME: /ml-cache/sentence-transformers
+    volumes:
+      - .:/app
+      - ${HOST_ARTIFACTS_DIR:-./artifacts}:/artifacts
+      - ${HOST_ML_CACHE_DIR:-D:/ml-cache}:/ml-cache
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: anecdote_finder
+      POSTGRES_USER: anecdote
+      POSTGRES_PASSWORD: anecdote
+    ports:
+      - "${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U anecdote -d anecdote_finder"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:
