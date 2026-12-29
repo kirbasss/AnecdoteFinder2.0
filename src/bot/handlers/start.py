@@ -15,8 +15,9 @@ router = Router()
 async def handle_start(message: Message, state: FSMContext) -> None:
     await state.clear()
     await message.answer(
-        "AnecdoteFinder\n\n"
-        "Ищи анекдоты по смыслу, получай персональные рекомендации "
-        "и оценивай понравившиеся.",
+        "Привет! Про что тебе рассказать анекдот?\n\n"
+        "Напиши тему своими словами, например «про кота на удалёнке».\n\n"
+        "Смешно? Жми «Нравится». Мимо? «Не нравится». "
+        "Я учту твои оценки в разделе «Рекомендации».",
         reply_markup=build_main_menu(),
     )
