@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from core.config import Settings, get_settings
-from ml.recommendation.features import FEATURE_NAMES, LEGACY_FEATURE_NAMES
+from ml.recommendation.features import FEATURE_NAMES, INTEREST_FEATURE_NAMES, LEGACY_FEATURE_NAMES
 from ml.recommendation.ranker import LightGbmRecommendationRanker
 
 
@@ -37,6 +37,6 @@ def active_ranker_path(root: Path) -> Path:
 
 def load_checked_ranker(path: Path) -> LightGbmRecommendationRanker:
     model = LightGbmRecommendationRanker.load(path)
-    if model.feature_names not in (LEGACY_FEATURE_NAMES, FEATURE_NAMES):
+    if model.feature_names not in (LEGACY_FEATURE_NAMES, INTEREST_FEATURE_NAMES, FEATURE_NAMES):
         raise ValueError("Ranker features changed; retrain before enabling recommendations")
     return model

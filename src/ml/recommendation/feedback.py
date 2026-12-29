@@ -9,7 +9,7 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from db.models import Interaction, InteractionEventType
+from db.models import Interaction, InteractionEventType, Joke
 
 
 @dataclass(frozen=True)
@@ -18,6 +18,7 @@ class FeedbackLabel:
     joke_id: int
     event_type: InteractionEventType
     created_at: datetime
+    text: str = ""
 
 
 @dataclass(frozen=True)
@@ -30,14 +31,18 @@ class FeedbackUserSplit:
         return bool(self.train_user_ids & self.evaluation_user_ids)
 
 
-async def load_latest_feedback_labels(session: AsyncSession) -> list[FeedbackLabel]:
-    result = await session.execute(
+async def load_latest_feedback_labels(
+    session: AsyncSession, *, only_user: int | None = None,
+) -> list[FeedbackLabel]:
+    statement = (
         select(
             Interaction.user_id,
             Interaction.joke_id,
             Interaction.event_type,
             Interaction.created_at,
+            Joke.text,
         )
+        .join(Joke, Joke.id == Interaction.joke_id)
         .where(
             Interaction.event_type.in_(
                 [InteractionEventType.LIKE, InteractionEventType.DISLIKE],
@@ -47,12 +52,15 @@ async def load_latest_feedback_labels(session: AsyncSession) -> list[FeedbackLab
             Interaction.user_id,
             Interaction.created_at.desc(),
             Interaction.id.desc(),
-        ),
+        )
     )
+    if only_user is not None:
+        statement = statement.where(Interaction.user_id == only_user, Joke.is_active)
+    result = await session.execute(statement)
 
     labels: list[FeedbackLabel] = []
     seen_pairs: set[tuple[int, int]] = set()
-    for user_id, joke_id, event_type, created_at in result:
+    for user_id, joke_id, event_type, created_at, text in result:
         pair = (user_id, joke_id)
         if pair in seen_pairs:
             continue
@@ -64,6 +72,7 @@ async def load_latest_feedback_labels(session: AsyncSession) -> list[FeedbackLab
                 joke_id=joke_id,
                 event_type=event_type,
                 created_at=created_at,
+                text=text,
             ),
         )
 

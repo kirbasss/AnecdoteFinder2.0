@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from ml.recommendation.dataset import RankingDataset
-from ml.recommendation.features import FEATURE_NAMES, LEGACY_FEATURE_NAMES
+from ml.recommendation.features import FEATURE_NAMES, INTEREST_FEATURE_NAMES, LEGACY_FEATURE_NAMES
 from ml.vectors import FloatArray, as_float_vector
 
 MODEL_FILENAME = "model.txt"
@@ -22,6 +22,26 @@ class LightGbmUnavailableError(RuntimeError):
 class RecommendationRanker(Protocol):
     def predict(self, features: FloatArray) -> FloatArray:
         ...
+
+
+class LogisticRecommendationRanker:
+    """Pointwise estimate of the probability of a like on the same frozen groups."""
+
+    def __init__(self, model: Any) -> None:
+        self._model = model
+
+    @classmethod
+    def train(cls, dataset: RankingDataset) -> LogisticRecommendationRanker:
+        from sklearn.linear_model import LogisticRegression
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+
+        model = make_pipeline(StandardScaler(), LogisticRegression(max_iter=500))
+        model.fit(dataset.feature_matrix(), dataset.labels())
+        return cls(model)
+
+    def predict(self, features: FloatArray) -> FloatArray:
+        return as_float_vector(self._model.predict_proba(features)[:, 1])
 
 
 @dataclass(frozen=True)
@@ -106,10 +126,13 @@ class LightGbmRecommendationRanker:
         )
 
     def predict(self, features: FloatArray) -> FloatArray:
-        # Existing five-column boosters remain usable during comparative evaluation.
-        if self.feature_names == LEGACY_FEATURE_NAMES and features.shape[1] == len(FEATURE_NAMES):
-            features = features[:, :len(LEGACY_FEATURE_NAMES)]
-        return as_float_vector(self._model.predict(features))
+        # Both older schemas are exact prefixes of the current input.
+        schemas = (LEGACY_FEATURE_NAMES, INTEREST_FEATURE_NAMES, FEATURE_NAMES)
+        if self.feature_names in schemas and features.shape[1] in {len(s) for s in schemas}:
+            if features.shape[1] < len(self.feature_names):
+                raise ValueError("Missing features for this ranker")
+            features = features[:, :len(self.feature_names)]
+        return as_float_vector(_booster(self._model).predict(features))
 
     def save(self, path: Path) -> None:
         path.mkdir(parents=True, exist_ok=True)

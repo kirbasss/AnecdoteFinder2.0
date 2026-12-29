@@ -20,10 +20,11 @@ from db.session import async_session_maker, engine
 from ml.embeddings.artifacts import load_joke_ids
 from ml.evaluation.metrics import evaluate_ranking
 from ml.inference.recommendation import active_ranker_path, load_checked_ranker
-from ml.recommendation.dataset import build_feedback_ranking_dataset
+from ml.recommendation.dataset import RankingDataset, build_feedback_ranking_dataset
 from ml.recommendation.features import (
     build_recommendation_feature_context,
     build_recommendation_feature_vector,
+    mean_liked_length,
 )
 from ml.recommendation.feedback import (
     FeedbackLabel,
@@ -31,7 +32,12 @@ from ml.recommendation.feedback import (
     group_feedback_labels_by_user,
     load_latest_feedback_labels,
 )
-from ml.recommendation.ranker import LightGbmRankerConfig, LightGbmRecommendationRanker
+from ml.recommendation.ranker import (
+    LightGbmRankerConfig,
+    LightGbmRecommendationRanker,
+    LogisticRecommendationRanker,
+    RecommendationRanker,
+)
 from ml.retrieval import NumpyVectorIndex
 from ml.vectors import as_float_matrix
 from services.recommendation import DEFAULT_NEGATIVE_PROFILE_WEIGHT
@@ -83,7 +89,7 @@ def rated_vectors(labels: list[FeedbackLabel]) -> SearchService:
 
 def validate(
     history: list[FeedbackLabel], future: list[FeedbackLabel], service: SearchService,
-    models: dict[str, LightGbmRecommendationRanker],
+    models: dict[str, RecommendationRanker],
 ) -> dict[str, float]:
     """Rank only rated items, using a frozen pre-holdout profile for each user."""
     groups = group_feedback_labels_by_user(history)
@@ -95,12 +101,15 @@ def validate(
         like = InteractionEventType.LIKE
         vector = service.get_joke_vector
         context = build_recommendation_feature_context(
+            liked_length=mean_liked_length(x.text for x in past if x.event_type == like),
             liked_vectors=[vector(x.joke_id) for x in past if x.event_type == like],
             disliked_vectors=[vector(x.joke_id) for x in past if x.event_type != like],
             negative_weight=DEFAULT_NEGATIVE_PROFILE_WEIGHT,
         )
         features = as_float_matrix([
-            build_recommendation_feature_vector(joke_vector=vector(x.joke_id), context=context)
+            build_recommendation_feature_vector(
+                joke_vector=vector(x.joke_id), joke_text=x.text, context=context,
+            )
             for x in targets
         ])
         relevant = [x.joke_id for x in targets if x.event_type == like]
@@ -157,21 +166,25 @@ def fit(
         return {"promoted": False, "reason": "insufficient fresh holdout"}
     config = LightGbmRankerConfig(n_estimators=50, num_leaves=5, min_child_samples=5)
 
-    def train_model(rows: list[FeedbackLabel]) -> tuple[LightGbmRecommendationRanker, list[int]]:
+    def training_data(rows: list[FeedbackLabel]) -> RankingDataset:
         dataset = build_feedback_ranking_dataset(
             rows, search_service=service, negative_weight=DEFAULT_NEGATIVE_PROFILE_WEIGHT,
         )
         if len(dataset.group_sizes) < 3:
             raise ValueError("Need at least three groups with likes and dislikes")
-        return LightGbmRecommendationRanker.train(dataset, config=config), dataset.group_sizes
+        return dataset
 
-    candidate, sizes = train_model(train)
-    models = {"candidate": candidate}
+    dataset = training_data(train)
+    candidate = LightGbmRecommendationRanker.train(dataset, config=config)
+    models: dict[str, RecommendationRanker] = {
+        "candidate": candidate,
+        "logistic": LogisticRecommendationRanker.train(dataset),
+    }
     if incumbent is not None:
         models["incumbent"] = incumbent
     metrics = validate(train, test, service, models)
     report: dict[str, object] = {
-        "train": len(train), "holdout": len(test), "groups": sizes,
+        "train": len(train), "holdout": len(test), "groups": dataset.group_sizes,
         "rated_ndcg_at_10": metrics, "promoted": False,
     }
     candidate.save(destination / "candidate")
@@ -180,13 +193,14 @@ def fit(
         return report
 
     # Only after model selection may the new model learn from the held-out ratings.
-    final, full_sizes = train_model(labels)
+    full = training_data(labels)
+    final = LightGbmRecommendationRanker.train(full, config=config)
     final.save(destination)
     loaded = load_checked_ranker(destination)
     probe = as_float_matrix([[0.0] * len(loaded.feature_names)])
     if not np.isfinite(loaded.predict(probe)).all():
         raise ValueError("Invalid saved model")
-    report.update(promoted=True, full_groups=full_sizes)
+    report.update(promoted=True, full_groups=full.group_sizes)
     return report
 
 

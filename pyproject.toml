@@ -29,6 +29,7 @@ dev = [
     "pytest>=8.3,<9",
     "pytest-asyncio>=0.23,<1",
     "ruff>=0.6,<1",
+    "scikit-learn>=1.5,<2",
 ]
 ml = [
     "datasets>=3.0,<5",
@@ -83,5 +84,5 @@ files = ["src", "training", "tests"]
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["aiogram.*"]
+module = ["aiogram.*", "sklearn.*", "threadpoolctl"]
 ignore_missing_imports = true

@@ -27,16 +27,18 @@ class StaticEmbedder:
 def test_build_feedback_ranking_dataset_groups_trainable_user_feedback() -> None:
     now = datetime(2026, 9, 3, 12, 0, tzinfo=UTC)
     labels = [
-        FeedbackLabel(1, 30, InteractionEventType.LIKE, now - timedelta(days=1)),
+        FeedbackLabel(1, 30, InteractionEventType.LIKE, now - timedelta(days=1), text="12345"),
         FeedbackLabel(
             user_id=1,
             joke_id=10,
+            text="123456789",
             event_type=InteractionEventType.LIKE,
             created_at=now,
         ),
         FeedbackLabel(
             user_id=1,
             joke_id=20,
+            text="123",
             event_type=InteractionEventType.DISLIKE,
             created_at=now - timedelta(seconds=1),
         ),
@@ -59,6 +61,8 @@ def test_build_feedback_ranking_dataset_groups_trainable_user_feedback() -> None
 
     assert {row.joke_id for row in dataset.examples} == {10, 20}
     assert np.allclose(dataset.feature_matrix()[:, 0], [0.7071068, 0.7071068])
+    # Both targets share the same historical length, before either rating was available.
+    np.testing.assert_allclose(dataset.feature_matrix()[:, -1], [2, 4])
     assert dataset.group_sizes == [2]
     assert dataset.users_included == 1
     assert dataset.users_skipped == 1

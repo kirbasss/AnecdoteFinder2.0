@@ -11,6 +11,7 @@ from ml.evaluation.metrics import RankingMetrics, aggregate_ranking_metrics, eva
 from ml.recommendation.features import (
     build_recommendation_feature_context,
     build_recommendation_feature_vector,
+    mean_liked_length,
 )
 from ml.recommendation.feedback import (
     FeedbackLabel,
@@ -203,8 +204,9 @@ async def evaluate_recommendation_ranker(
             candidate_count=candidate_count,
             negative_weight=negative_weight,
         )
-        recommended_ids = _rank_candidate_hits(
+        recommended_ids = await _rank_candidate_hits(
             case,
+            joke_repository=joke_repository,
             candidate_hits=candidate_hits,
             search_service=search_service,
             ranker=ranker,
@@ -388,15 +390,21 @@ def _merge_candidates(
     ]
 
 
-def _rank_candidate_hits(
+async def _rank_candidate_hits(
     case: UserEvaluationCase,
     *,
     candidate_hits: list[SearchHit],
+    joke_repository: JokeRepository,
     search_service: SearchService,
     ranker: RecommendationRanker,
     negative_weight: float,
 ) -> list[int]:
+    jokes = await joke_repository.get_many_by_ids(
+        [*case.train_liked_ids, *(hit.joke_id for hit in candidate_hits)]
+    )
+    texts = {j.id: j.text for j in jokes}
     context = build_recommendation_feature_context(
+        liked_length=mean_liked_length(texts[j] for j in case.train_liked_ids if j in texts),
         liked_vectors=_vectors_for_jokes(case.train_liked_ids, search_service=search_service),
         disliked_vectors=_vectors_for_jokes(case.train_disliked_ids, search_service=search_service),
         negative_weight=negative_weight,
@@ -411,6 +419,7 @@ def _rank_candidate_hits(
         feature_vector = build_recommendation_feature_vector(
             joke_vector=joke_vector,
             context=context,
+            joke_text=texts[hit.joke_id],
         )
         rows.append(
             (

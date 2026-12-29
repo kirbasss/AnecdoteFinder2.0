@@ -10,6 +10,7 @@ from ml.recommendation.features import (
     FEATURE_NAMES,
     build_recommendation_feature_context,
     build_recommendation_feature_vector,
+    mean_liked_length,
 )
 from ml.recommendation.feedback import FeedbackLabel, group_feedback_labels_by_user
 from ml.retrieval import JokeVectorNotFoundError
@@ -108,6 +109,9 @@ def _examples_for_user(
 ) -> list[RankingExample]:
     examples: list[RankingExample] = []
     context = build_recommendation_feature_context(
+        liked_length=mean_liked_length(
+            item.text for item in history if item.event_type == InteractionEventType.LIKE
+        ),
         liked_vectors=_vectors_for_labels(
             history, search_service=search_service, event_type=InteractionEventType.LIKE,
         ),
@@ -126,6 +130,7 @@ def _examples_for_user(
 
         features = build_recommendation_feature_vector(
             joke_vector=joke_vector,
+            joke_text=target_label.text,
             context=context,
         )
         examples.append(
