@@ -26,6 +26,11 @@ class FaissVectorIndex:
         self._joke_ids = joke_ids
         self._row_by_joke_id = {joke_id: row for row, joke_id in enumerate(joke_ids)}
 
+    def warm_up(self) -> None:
+        """Touch mapped index pages once without loading the text encoder."""
+        if self._joke_ids:
+            self.search_by_vector(self.get_vector(self._joke_ids[0]), limit=1)
+
     def search_by_vector(self, vector: FloatArray, *, limit: int = 10) -> list[SearchHit]:
         if limit <= 0 or not self._joke_ids:
             return []
@@ -139,7 +144,9 @@ def load_faiss_vector_index(*, index_path: Path, joke_ids_path: Path) -> FaissVe
         raise FileNotFoundError(msg)
 
     faiss = _import_faiss()
-    index = faiss.read_index(str(index_path))
+    # Share the read-only flat vector pages across the bot, API and worker.
+    flags = getattr(faiss, "IO_FLAG_MMAP_IFC", 0) | faiss.IO_FLAG_READ_ONLY
+    index = faiss.read_index(str(index_path), flags)
     return FaissVectorIndex(index=index, joke_ids=load_joke_ids(joke_ids_path))
 
 

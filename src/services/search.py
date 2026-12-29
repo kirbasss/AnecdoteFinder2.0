@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from ml.embeddings import TextEmbedder
-from ml.retrieval import SearchHit, VectorIndex
+from ml.retrieval import FaissVectorIndex, SearchHit, VectorIndex
 from ml.vectors import FloatArray
 
 
@@ -11,6 +11,10 @@ class SearchService:
     def __init__(self, *, embedder: TextEmbedder, index: VectorIndex) -> None:
         self._embedder = embedder
         self._index = index
+
+    def warm_up(self) -> None:
+        if isinstance(self._index, FaissVectorIndex):
+            self._index.warm_up()
 
     async def search_hits(
         self,
