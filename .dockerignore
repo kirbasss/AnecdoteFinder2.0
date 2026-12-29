@@ -1,4 +1,6 @@
 .env
+.ml-cache
+*-source.zip
 .venv
 __pycache__
 .pytest_cache

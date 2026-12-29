@@ -44,3 +44,7 @@ data/processed/*
 
 # Local project context
 /PROJECT_CONTEXT.md
+
+# Local exports and model cache
+/*-source.zip
+/.ml-cache/
