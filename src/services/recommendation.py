@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from itertools import zip_longest
 from typing import TYPE_CHECKING
 
+import numpy as np
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models import InteractionEventType, RecommendationMode, UserSettings
@@ -16,8 +17,14 @@ from ml.recommendation.diversity import diversify_hits
 from ml.recommendation.features import (
     build_recommendation_feature_context,
     build_recommendation_feature_vector,
+    mean_liked_length,
 )
+from ml.recommendation.feedback import FeedbackLabel
 from ml.recommendation.interests import Interest, cluster_likes
+from ml.recommendation.profile import (
+    adaptive_negative_weight,
+    recent_like_weights,
+)
 from ml.recommendation.profile import (
     build_recommendation_profile_vector as build_recommendation_profile_vector,
 )
@@ -49,6 +56,7 @@ class UserRecommendationProfile:
     liked_count: int
     disliked_count: int
     vector: FloatArray | None
+    liked_ids: tuple[int, ...] = ()
     liked_vectors: tuple[FloatArray, ...] = ()
     disliked_vectors: tuple[FloatArray, ...] = ()
 
@@ -102,6 +110,7 @@ class RecommendationService:
         )
         return UserRecommendationProfile(
             user_id=user_id,
+            liked_ids=tuple(liked_ids),
             liked_count=len(liked_ids),
             disliked_count=len(disliked_ids),
             vector=vector,
@@ -143,6 +152,8 @@ class RecommendationService:
             if settings.recommendation_mode == RecommendationMode.PERSONALIZED:
                 return []
             return await self._cold_start_hits(
+                search_service=search_service,
+                previous_ids=previous_ids,
                 excluded_joke_ids=excluded_joke_ids,
                 limit=limit,
                 offset=offset,
@@ -214,16 +225,21 @@ class RecommendationService:
             excluded=excluded_joke_ids,
             candidate_limit=candidate_limit,
         )
-        return self._order_candidates(
+        vectors = _candidate_vectors([hit.joke_id for hit in candidates], search_service)
+        scores = None
+        if self._ranker is not None:
+            predictions = await self._candidate_scores(
+                profile, interests, vectors, {"LightGBM": self._ranker}
+            )
+            scores = predictions.get("LightGBM")
+        ordered = _order_candidates(
             candidates,
-            profile=profile,
-            search_service=search_service,
-            previous_ids=previous_ids,
-            limit=limit,
-            offset=offset,
-            ranker=self._ranker,
-            interests=interests,
+            vectors=vectors,
+            previous=_vectors_for_jokes(list(previous_ids), search_service=search_service),
+            limit=offset + limit,
+            scores=scores,
         )
+        return _rank_hits(ordered[offset:], offset=offset)
 
     async def _with_interests(
         self,
@@ -257,89 +273,164 @@ class RecommendationService:
         search_service: SearchService,
         excluded: set[int],
         previous_ids: tuple[int, ...],
+        history: list[FeedbackLabel],
+        experiments: dict[str, RecommendationRanker],
         limit: int = 10,
-    ) -> tuple[list[int], list[int]]:
-        if self._ranker is None:
-            raise RecommendationServiceError("Для сравнения нужен LightGBM.")
+    ) -> dict[str, list[int]]:
         profile = await self.build_user_profile(user_id=user_id, search_service=search_service)
         if profile.vector is None:
             raise RecommendationServiceError("Сначала оцени несколько анекдотов в обычной ленте.")
-        pool = await search_service.search_vector_hits(
-            profile.vector, limit=self._candidate_pool_size
-        )
-        candidates = await self._filter_hits(
-            pool,
-            excluded_joke_ids=excluded,
-            candidate_count=self._candidate_pool_size,
-        )
 
         interests = cluster_likes(profile.liked_vectors)
-        if not interests:
-            raise RecommendationServiceError(
-                "Для сравнения нужны минимум 6 лайков и 3 разных вектора."
-            )
-        mixed = await self._with_interests(
-            candidates,
-            interests=interests,
-            search_service=search_service,
-            excluded=excluded,
-            candidate_limit=self._candidate_pool_size,
-        )
-        if {h.joke_id for h in mixed} == {h.joke_id for h in candidates}:
-            raise RecommendationServiceError("В кластерах пока нет новых кандидатов.")
-
-        def top(pool_hits: list[SearchHit]) -> list[int]:
-            hits = self._order_candidates(
-                pool_hits,
-                profile=profile,
+        sizes = (self._candidate_pool_size, 2 * self._candidate_pool_size)
+        # Search each center once. Truncate before filtering to match normal pagination.
+        sources = [
+            await search_service.search_vector_hits(vector, limit=max(sizes))
+            for vector in (profile.vector, *(i.center for i in interests))
+        ]
+        ids = {hit.joke_id for source in sources for hit in source} - excluded
+        active = await self._jokes.get_active_ids(list(ids))
+        pools: dict[str, list[SearchHit]] = {}
+        for size in sizes:
+            filtered = [
+                [hit for hit in source[:size] if hit.joke_id in active]
+                for source in sources
+            ]
+            global_hits = filtered[0]
+            if len(global_hits) < limit:
+                continue
+            pools[f"Общий профиль · {size}"] = global_hits
+            if interests:
+                pools[f"Профиль + кластеры · {size}"] = _blend_interests(
+                    global_hits, filtered[1:]
+                )
+        # Additional controls vary only retrieval; using the same MMR avoids a
+        # separate feature matrix (and different training distribution) per query.
+        controls: dict[str, list[SearchHit]] = {}
+        largest = pools.get(f"Общий профиль · {max(sizes)}")
+        if largest:
+            controls = await self._retrieval_controls(
+                profile=profile, history=history, interests=interests,
                 search_service=search_service,
-                previous_ids=previous_ids,
-                limit=limit,
-                offset=0,
-                ranker=self._ranker,
-                interests=interests,
+                global_hits=largest, excluded=excluded, size=max(sizes),
             )
-            if len(hits) != limit:
-                raise RecommendationServiceError("В подборке не хватает новых анекдотов.")
-            return [hit.joke_id for hit in hits]
+            pools.update(controls)
+        if not pools:
+            raise RecommendationServiceError("В подборке не хватает новых анекдотов.")
 
-        return top(candidates), top(mixed)
+        models: dict[str, RecommendationRanker] = {}
+        if self._ranker is not None:
+            models["LightGBM"] = self._ranker
+        models.update(experiments)
+        # One feature matrix and one prediction per model for the entire round.
+        candidates = dict.fromkeys(hit.joke_id for pool in pools.values() for hit in pool)
+        vectors = _candidate_vectors(list(candidates), search_service)
+        scores = await self._candidate_scores(profile, interests, vectors, models)
+        previous = _vectors_for_jokes(list(previous_ids), search_service=search_service)
+        variants: dict[str, list[int]] = {}
+        for name, pool in pools.items():
+            for method, predictions in scores.items():
+                if name in controls and predictions is not None:
+                    continue
+                # Compare feature subsets on one identical pool to limit the round length.
+                if method.startswith("LGB-") and name != f"Общий профиль · {max(sizes)}":
+                    continue
+                top = _order_candidates(
+                    pool, vectors=vectors, previous=previous, scores=predictions, limit=limit,
+                )
+                if len(top) == limit:
+                    variants[f"{name} · {method}"] = [hit.joke_id for hit in top]
+        if len(variants) < 2:
+            raise RecommendationServiceError("В подборках не хватает новых анекдотов.")
+        return variants
 
-    def _order_candidates(
+    async def _retrieval_controls(
         self,
-        filtered_hits: list[SearchHit],
         *,
         profile: UserRecommendationProfile,
+        history: list[FeedbackLabel],
+        interests: tuple[Interest, ...],
         search_service: SearchService,
-        previous_ids: tuple[int, ...],
-        limit: int,
-        offset: int,
-        ranker: RecommendationRanker | None,
-        interests: tuple[Interest, ...] | None = None,
-    ) -> list[SearchHit]:
-        vectors: dict[int, FloatArray] = {}
-        for hit in filtered_hits:
+        global_hits: list[SearchHit],
+        excluded: set[int],
+        size: int,
+    ) -> dict[str, list[SearchHit]]:
+        controls: dict[str, list[SearchHit]] = {}
+        if interests and len(interests) != 3:
+            controls[f"Профиль + 3 кластера · {size}"] = await self._with_interests(
+                global_hits, interests=cluster_likes(profile.liked_vectors, fixed_three=True),
+                search_service=search_service, excluded=excluded, candidate_limit=size,
+            )
+
+        # Keep timestamps aligned with their vectors even if an ID left the index.
+        likes = []
+        times = []
+        for label in history:
+            if label.event_type != InteractionEventType.LIKE:
+                continue
             try:
-                vectors[hit.joke_id] = search_service.get_joke_vector(hit.joke_id)
+                likes.append(search_service.get_joke_vector(label.joke_id))
             except JokeVectorNotFoundError:
                 continue
-        ranked = [hit for hit in filtered_hits if hit.joke_id in vectors]
-        if ranker is not None and ranked:
-            ranked = _rerank_hits_with_ranker(
-                ranked,
-                profile=profile,
-                vectors=vectors,
-                ranker=ranker,
-                interests=interests,
-                negative_weight=self._negative_weight,
+            times.append(label.created_at)
+        if not likes:
+            return controls
+        weights = recent_like_weights(times)
+        adaptive = adaptive_negative_weight(len(profile.disliked_vectors), self._negative_weight)
+        options: list[tuple[str, list[float] | None, float]] = []
+        has_recency = len(set(weights)) > 1
+        if has_recency:
+            options.append(("Свежесть", weights, self._negative_weight))
+        if profile.disliked_vectors:
+            options.append(("Вес дизлайков", None, adaptive))
+            if has_recency:
+                options.append(("Свежесть + вес дизлайков", weights, adaptive))
+        for name, liked_weights, negative_weight in options:
+            vector = build_recommendation_profile_vector(
+                liked_vectors=likes,
+                disliked_vectors=list(profile.disliked_vectors),
+                negative_weight=negative_weight,
+                liked_weights=liked_weights,
             )
-        ordered = diversify_hits(
-            ranked,
-            vectors=[vectors[hit.joke_id] for hit in ranked],
-            previous=_vectors_for_jokes(list(previous_ids), search_service=search_service),
-            limit=offset + limit,
+            if vector is None:
+                continue
+            hits = await search_service.search_vector_hits(vector, limit=size)
+            controls[f"{name} · {size}"] = await self._filter_hits(
+                hits, excluded_joke_ids=excluded, candidate_count=size,
+            )
+        return controls
+
+    async def _candidate_scores(
+        self,
+        profile: UserRecommendationProfile,
+        interests: tuple[Interest, ...],
+        vectors: dict[int, FloatArray],
+        models: dict[str, RecommendationRanker],
+    ) -> dict[str, dict[int, float] | None]:
+        scores: dict[str, dict[int, float] | None] = {"Без модели": None}
+        if not models or not vectors:
+            return scores
+        jokes = await self._jokes.get_many_by_ids([*vectors, *profile.liked_ids])
+        texts = {j.id: j.text for j in jokes}
+        context = build_recommendation_feature_context(
+            interests=interests,
+            liked_vectors=list(profile.liked_vectors),
+            disliked_vectors=list(profile.disliked_vectors),
+            liked_length=mean_liked_length(texts[i] for i in profile.liked_ids if i in texts),
+            negative_weight=self._negative_weight,
         )
-        return _rank_hits(ordered[offset:], offset=offset)
+        features = as_float_matrix([
+            build_recommendation_feature_vector(
+                joke_vector=vector, joke_text=texts[joke_id], context=context,
+            )
+            for joke_id, vector in vectors.items()
+        ])
+        for name, model in models.items():
+            values = model.predict(features)
+            if len(values) != len(vectors) or not np.isfinite(values).all():
+                raise ValueError("Invalid ranker predictions")
+            scores[name] = dict(zip(vectors, map(float, values), strict=True))
+        return scores
 
     async def recommend(
         self,
@@ -379,6 +470,8 @@ class RecommendationService:
     async def _cold_start_hits(
         self,
         *,
+        search_service: SearchService,
+        previous_ids: tuple[int, ...],
         excluded_joke_ids: set[int],
         limit: int,
         offset: int,
@@ -386,17 +479,35 @@ class RecommendationService:
         target_count = offset + limit
         joke_ids: list[int] = []
         db_offset = 0
-        batch_size = max(target_count, 100)
-
-        while len(joke_ids) < target_count:
-            jokes = await self._jokes.list_active(limit=batch_size, offset=db_offset)
+        # Use a stable window so adjacent pages don't shuffle the same items back in.
+        pool_size = max(target_count, 100)
+        while len(joke_ids) < pool_size:
+            jokes = await self._jokes.list_active(limit=pool_size, offset=db_offset)
             if not jokes:
                 break
 
             joke_ids.extend(joke.id for joke in jokes if joke.id not in excluded_joke_ids)
             db_offset += len(jokes)
+            if len(jokes) < pool_size:
+                break
 
-        selected_ids = joke_ids[offset : offset + limit]
+        joke_ids = joke_ids[:pool_size]
+        vectors = _candidate_vectors(joke_ids, search_service)
+        candidates = [
+            SearchHit(joke_id=joke_id, score=0.0, rank=rank)
+            for rank, joke_id in enumerate(vectors, start=1)
+        ]
+        ordered = diversify_hits(
+            candidates,
+            vectors=list(vectors.values()),
+            previous=_vectors_for_jokes(list(previous_ids), search_service=search_service),
+            limit=target_count,
+            penalty=1.0,
+        )
+        # New catalog entries may still be waiting for the next index build.
+        order = [hit.joke_id for hit in ordered]
+        order.extend(joke_id for joke_id in joke_ids if joke_id not in vectors)
+        selected_ids = order[offset : offset + limit]
         return [
             SearchHit(joke_id=joke_id, score=0.0, rank=offset + rank)
             for rank, joke_id in enumerate(selected_ids, start=1)
@@ -560,34 +671,38 @@ def _blend_interests(
     return _rank_hits(list(selected.values()), offset=0)
 
 
-def _rerank_hits_with_ranker(
+def _candidate_vectors(ids: list[int], search_service: SearchService) -> dict[int, FloatArray]:
+    vectors = {}
+    for joke_id in ids:
+        try:
+            vectors[joke_id] = search_service.get_joke_vector(joke_id)
+        except JokeVectorNotFoundError:
+            continue
+    return vectors
+
+
+def _order_candidates(
     hits: list[SearchHit],
     *,
-    profile: UserRecommendationProfile,
     vectors: dict[int, FloatArray],
-    ranker: RecommendationRanker,
-    interests: tuple[Interest, ...] | None,
-    negative_weight: float,
+    previous: list[FloatArray],
+    scores: dict[int, float] | None,
+    limit: int,
 ) -> list[SearchHit]:
-    context = build_recommendation_feature_context(
-        interests=interests,
-        liked_vectors=list(profile.liked_vectors),
-        disliked_vectors=list(profile.disliked_vectors),
-        negative_weight=negative_weight,
+    ranked = [hit for hit in hits if hit.joke_id in vectors]
+    if scores is not None:
+        # Preserve retrieval order for tied predictions.
+        ranked = [
+            SearchHit(joke_id=hit.joke_id, score=scores[hit.joke_id], rank=hit.rank)
+            for hit in ranked
+        ]
+        ranked.sort(key=lambda hit: -hit.score)
+    return diversify_hits(
+        ranked,
+        vectors=[vectors[hit.joke_id] for hit in ranked],
+        previous=previous,
+        limit=limit,
     )
-    features = [
-        build_recommendation_feature_vector(joke_vector=vectors[hit.joke_id], context=context)
-        for hit in hits
-    ]
-    scores = ranker.predict(as_float_matrix(features))
-    if len(scores) != len(hits):
-        raise ValueError("Ranker returned a different number of scores than feature rows")
-
-    # Stable sort keeps retrieval order for tied LightGBM predictions.
-    return [
-        SearchHit(joke_id=hits[i].joke_id, score=float(scores[i]), rank=rank)
-        for rank, i in enumerate(sorted(range(len(hits)), key=lambda i: -scores[i]), start=1)
-    ]
 
 
 def _rank_hits(hits: list[SearchHit], *, offset: int) -> list[SearchHit]:

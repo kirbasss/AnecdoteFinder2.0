@@ -12,6 +12,7 @@ class BlindTrial(Base, TimestampMixin):
     version: Mapped[str]
     baseline: Mapped[list[int]] = mapped_column(JSON)
     ranked: Mapped[list[int]] = mapped_column(JSON)
+    variants: Mapped[dict[str, list[int]] | None] = mapped_column(JSON)
     presentation: Mapped[list[int]] = mapped_column(JSON)
     votes: Mapped[list[bool]] = mapped_column(JSON, default=list)
     completed: Mapped[bool] = mapped_column(default=False)

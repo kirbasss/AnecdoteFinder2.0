@@ -1,13 +1,22 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from db.base import Base
-from db.models import ContextType, Interaction, InteractionEventType, Joke, RecommendationMode, User
+from db.models import (
+    BlindTrial,
+    ContextType,
+    Interaction,
+    InteractionEventType,
+    Joke,
+    RecommendationMode,
+    User,
+)
 from db.repositories.interactions import InteractionCreate, InteractionRepository
 from ml.embeddings import TextEmbedder
 from ml.retrieval import NumpyVectorIndex
@@ -33,7 +42,7 @@ class ReverseCandidateScoreRanker:
         return as_float_vector([-float(value) for value in features[:, 0]])
 
 
-async def test_blind_trial_freezes_two_lists_and_publishes_only_complete_votes() -> None:
+async def test_blind_trial_freezes_all_lists_and_publishes_only_complete_votes() -> None:
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
         async with engine.begin() as connection:
@@ -44,8 +53,10 @@ async def test_blind_trial_freezes_two_lists_and_publishes_only_complete_votes()
             jokes = [Joke(text=str(i)) for i in range(226)]
             session.add_all([user, *jokes])
             await session.flush()
+            started = datetime.now(UTC) - timedelta(days=1)
             session.add_all(
                 Interaction(
+                    created_at=started + timedelta(minutes=joke.id),
                     user_id=user.id,
                     joke_id=joke.id,
                     event_type=InteractionEventType.LIKE,
@@ -82,22 +93,40 @@ async def test_blind_trial_freezes_two_lists_and_publishes_only_complete_votes()
             assert set(trial.ranked) & {j.id for j in jokes[-20:]}
             assert not set(trial.baseline) & {j.id for j in jokes[-20:]}
             assert jokes[0].id not in trial.presentation
-            assert len(trial.presentation) == len(set(trial.baseline) | set(trial.ranked))
+            assert trial.variants
+            assert sum("LightGBM" in name for name in trial.variants) == 4
+            assert not any("LogReg" in name for name in trial.variants)
+            assert not any("дизлайков" in name for name in trial.variants)
+            assert all(len(set(ids)) == 10 for ids in trial.variants.values())
+            union = {j for ids in trial.variants.values() for j in ids}
+            assert sorted(trial.presentation) == sorted(union)
             vote(session, trial, False)
             await session.commit()
         async with maker() as session:
             resumed = await open_trial(session, 123)
             assert resumed and resumed.votes == [False]
+            assert resumed.variants == trial.variants
             assert len(list(await session.scalars(select(Interaction)))) == 6
             resumed.votes = resumed.votes[:-1]
             for joke_id in resumed.presentation:
                 vote(session, resumed, joke_id == resumed.baseline[0])
             await session.commit()
             assert await open_trial(session, 123) is None
+            assert "LIKES@10 и NDCG@10" in result(resumed)
             assert "1/10" in result(resumed)
             assert "1.000" in result(resumed)
             assert "Профиль + кластеры" in result(resumed)
             assert len(list(await session.scalars(select(Interaction)))) == 6 + len(resumed.votes)
+            # The next round has both classes, so all three rankers are available.
+            second = await create_trial(session, 123, search, ReverseCandidateScoreRanker(), "v2")
+            assert second.variants and len(second.variants) >= 12
+            assert any("Свежесть" in name for name in second.variants)
+            assert any("Вес дизлайков" in name for name in second.variants)
+            assert sum("LogReg" in name for name in second.variants) == 4
+            assert set(second.presentation).isdisjoint(resumed.presentation)
+            for _ in second.presentation:
+                vote(session, second, False)
+            assert result(second).count("0/10") == len(second.variants)
             await SettingsService(session).reset_history(user.id)
             assert await session.get(type(resumed), resumed.id) is None
     finally:
@@ -253,6 +282,29 @@ async def test_recommendation_service_uses_cold_start_for_user_without_feedback(
         await engine.dispose()
 
 
+async def test_first_page_separates_near_duplicates_and_preserves_pagination() -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        async with async_sessionmaker(engine, expire_on_commit=False)() as session:
+            user = User(telegram_user_id=321)
+            jokes = [Joke(text=str(i)) for i in range(4)]
+            session.add_all([user, *jokes])
+            await session.flush()
+            search = _search_service(
+                joke_ids=[j.id for j in jokes],
+                embeddings=[[1, 0], [1, 0], [0, 1], [0, 1]],
+            )
+            service = RecommendationService(session)
+            first = await service.recommend(user.id, search_service=search, limit=2)
+            second = await service.recommend(user.id, search_service=search, limit=2, offset=2)
+            assert first == [jokes[0].id, jokes[2].id]
+            assert sorted(first + second) == sorted(j.id for j in jokes)
+    finally:
+        await engine.dispose()
+
+
 async def test_recommendation_service_personalized_mode_requires_feedback() -> None:
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     try:
@@ -399,3 +451,13 @@ def _search_service(*, joke_ids: list[int], embeddings: list[list[float]]) -> Se
         joke_ids=joke_ids,
     )
     return SearchService(embedder=embedder, index=index)
+
+
+def test_pre_migration_blind_result_uses_saved_lists() -> None:
+    trial = BlindTrial(
+        user_id=1, baseline=list(range(10)), ranked=list(reversed(range(10))),
+        version="legacy", presentation=list(range(10)), votes=[True] + [False] * 9,
+        completed=True,
+    )
+    assert result(trial).count("LIKES@10: 1/10") == 2
+    assert result(trial).count("1.000") == 1
